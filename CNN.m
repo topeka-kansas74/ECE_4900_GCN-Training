@@ -1,4 +1,5 @@
-clear; clc;
+clear;
+clc;
 rng default
 
 dataFolder = "/home/kronos/Downloads/GCN_coding/ML_data/ML_data";
@@ -44,8 +45,8 @@ end
 n = numel(Y);
 p = randperm(n);
 
-nTrain = floor(0.70*n);
-nVal   = floor(0.15*n);
+nTrain = floor(0.80*n);
+nVal   = floor(0.20*n);
 
 idxTrain = p(1:nTrain);
 idxVal   = p(nTrain+1:nTrain+nVal);
@@ -53,7 +54,7 @@ idxTest  = p(nTrain+nVal+1:end);
 
 % Small basic CNN
 layers = [
-    imageInputLayer([inputSize 1], Normalization="none")
+    imageInputLayer([inputSize 1], Normalization="zscore")
 
     convolution2dLayer(3, 16, Padding="same")
     batchNormalizationLayer
