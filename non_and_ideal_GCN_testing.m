@@ -10,9 +10,9 @@ close all;
 rng(42);
 
 %% 1. Load and Combine Datasets
-idealFolder = "/Users/berilural/Downloads/ML_data/ideal";
-Rx1Folder = "/Users/berilural/Downloads/ML_data/rx_data1";
-Rx2Folder = "/Users/berilural/Downloads/ML_data/rx_data2";
+idealFolder = "/home/kronos/Downloads/GCN_coding/ML_data/ML_data/ideal";
+Rx1Folder = "/home/kronos/Downloads/GCN_coding/ML_data/ML_data/rx_data1";
+Rx2Folder = "/home/kronos/Downloads/GCN_coding/ML_data/ML_data/rx_data2";
 
 % Create datastores for both folders
 imdsIdeal = imageDatastore(idealFolder, IncludeSubfolders=true, LabelSource="foldernames");
@@ -64,14 +64,6 @@ for i = 1:N
     X(i,:) = I(:)';
 end
 
-% Standardize features over the entire combined dataset distribution
-mu = mean(X, 1);
-sigma = std(X, 0, 1);
-sigma(sigma < 1e-8) = 1;
-X = (X - mu) ./ sigma;
-
-fprintf('Feature matrix size: %d x %d\n', size(X,1), size(X,2));
-
 %% 3. Stratified Train/Test Split (80/20)
 % Ensures both ideal and non-ideal samples are mixed proportionally 
 % into both training and test sets.
@@ -91,6 +83,14 @@ end
 
 fprintf('Training images: %d\n', sum(trainMask));
 fprintf('Test images: %d\n', sum(testMask));
+
+mu = mean(X(trainMask,:), 1);
+sigma = std(X(trainMask,:), 0, 1);
+
+sigma(sigma < 1e-8) = 1;
+
+X = (X - mu) ./ sigma;
+
 
 % One-hot labels: rows are classes, columns are images[cite: 2]
 Y = zeros(4, N);
@@ -149,65 +149,112 @@ AtestNorm = spdiags(1./sqrt(max(testDegree, 1)), 0, nTest, nTest) ...
     * Atest ...
     * spdiags(1./sqrt(trainDegree), 0, nTrain, nTrain);
 
-%% 6. Initialize GCN Parameters & Weights[cite: 2]
+%% 6. Initialize GCN Parameters & Weights
 
-numHidden = 64;
+numHidden1 = 128;
+numHidden2 = 64;
+numHidden3 = 32;
+
 numClasses = 4;
-numEpochs = 250;
-learnRate = 0.005;
+
+numEpochs = 300;
+learnRate = 0.001;
 weightDecay = 1e-4;
+dropoutRate = 0.1;
 
 dlXtrain = dlarray(single(Xtrain'));
 dlAtrain = dlarray(single(full(AtrainNorm)));
 dlYtrain = dlarray(single(Y(:, trainMask)));
 
-% Initialize weights with He initialization
-W1 = dlarray(single(randn(numHidden, numFeatures) * sqrt(2/(numFeatures + numHidden))));
-W2 = dlarray(single(randn(numClasses, numHidden) * sqrt(2/(numHidden + numClasses))));
+% He initialization
+W1 = dlarray(single(randn(numHidden1, numFeatures) * sqrt(2/numFeatures)));
+W2 = dlarray(single(randn(numHidden2, numHidden1) * sqrt(2/numHidden1)));
+W3 = dlarray(single(randn(numHidden3, numHidden2) * sqrt(2/numHidden2)));
+W4 = dlarray(single(randn(numClasses, numHidden3) * sqrt(2/numHidden3)));
 
+% Adam optimizer states
 avgGrad1 = []; avgSqGrad1 = [];
 avgGrad2 = []; avgSqGrad2 = [];
+avgGrad3 = []; avgSqGrad3 = [];
+avgGrad4 = []; avgSqGrad4 = [];
 
 lossHistory = zeros(numEpochs, 1);
 
-%% 7. Train the GCN[cite: 2]
+
+%% 7. Train the GCN
 
 fprintf('\nStarting mixed-dataset GCN training...\n');
-for epoch = 1:numEpochs
-    [loss, gradW1, gradW2] = dlfeval(@gcnModelLoss, W1, W2, dlXtrain, dlAtrain, dlYtrain, weightDecay);
 
-    [W1, avgGrad1, avgSqGrad1] = adamupdate(W1, gradW1, avgGrad1, avgSqGrad1, epoch, learnRate);
-    [W2, avgGrad2, avgSqGrad2] = adamupdate(W2, gradW2, avgGrad2, avgSqGrad2, epoch, learnRate);
+for epoch = 1:numEpochs
+
+    [loss, gradW1, gradW2, gradW3, gradW4] = ...
+        dlfeval(@gcnModelLoss, ...
+        W1, W2, W3, W4, ...
+        dlXtrain, dlAtrain, dlYtrain, ...
+        weightDecay, dropoutRate);
+
+    % Update weights
+    [W1, avgGrad1, avgSqGrad1] = ...
+        adamupdate(W1, gradW1, avgGrad1, avgSqGrad1, epoch, learnRate);
+
+    [W2, avgGrad2, avgSqGrad2] = ...
+        adamupdate(W2, gradW2, avgGrad2, avgSqGrad2, epoch, learnRate);
+
+    [W3, avgGrad3, avgSqGrad3] = ...
+        adamupdate(W3, gradW3, avgGrad3, avgSqGrad3, epoch, learnRate);
+
+    [W4, avgGrad4, avgSqGrad4] = ...
+        adamupdate(W4, gradW4, avgGrad4, avgSqGrad4, epoch, learnRate);
 
     lossHistory(epoch) = double(extractdata(loss));
 
     if mod(epoch, 25) == 0
-        fprintf('Epoch %d/%d | Loss: %.6f\n', epoch, numEpochs, lossHistory(epoch));
+        fprintf('Epoch %d/%d | Loss: %.6f\n', ...
+            epoch, numEpochs, lossHistory(epoch));
     end
 end
+
 fprintf('Training complete.\n');
 
-%% 8. Evaluate on the Mixed Test Set[cite: 2]
+%% 8. Evaluate on the Mixed Test Set
 
 dlAtest = dlarray(single(full(AtestNorm)));
-Htest = W1 * dlXtrain * dlAtest';
-Htest = max(Htest, 0);
-Ztest = W2 * Htest;
 
+% Layer 1
+H1 = W1 * dlXtrain;
+H1 = H1 * dlAtrain';
+H1 = max(H1, 0);
+
+% Layer 2
+H2 = W2 * H1;
+H2 = H2 * dlAtrain';
+H2 = max(H2, 0);
+
+% Layer 3
+H3 = W3 * H2;
+H3 = H3 * dlAtrain';
+H3 = max(H3, 0);
+
+% Connect test nodes to training nodes
+Htest = H3 * dlAtest';
+
+% Output layer
+Ztest = W4 * Htest;
+
+% Softmax
 Ztest = Ztest - max(Ztest, [], 1);
+
 Ptest = exp(Ztest);
 Ptest = Ptest ./ sum(Ptest, 1);
 
 Ptest = extractdata(Ptest)';
+
 [~, predictedClass] = max(Ptest, [], 2);
+
 predictedLabels = predictedClass - 1;
 actualLabels = y(testMask);
 
 accuracy = mean(predictedLabels == actualLabels);
-
-fprintf('\n========================================\n');
-fprintf('Mixed Test Set Accuracy: %.2f%%\n', accuracy * 100);
-fprintf('========================================\n');
 
 %% Confusion Matrix Visualization[cite: 2]
 
@@ -220,20 +267,68 @@ confusionchart(C, {'0', '1', '2', '3'});
 title(sprintf('Full Mixed GCN Test Accuracy: %.2f%%', accuracy * 100));
 
 %% Loss Function Helper[cite: 2]
-function [loss, gradW1, gradW2] = gcnModelLoss(W1, W2, X, A, Y, weightDecay)
-    H = W1 * X;
-    H = H * A';
-    H = max(H, 0);
+   function [loss, gradW1, gradW2, gradW3, gradW4] = ...
+    gcnModelLoss(W1, W2, W3, W4, X, A, Y, weightDecay, dropoutRate)
 
-    Z = W2 * H;
+    % Layer 1
+    H1 = W1 * X;
+    H1 = H1 * A';
+    H1 = max(H1, 0);
+
+    % Dropout
+    H1 = customDropout(H1, dropoutRate);
+
+    % Layer 2
+    H2 = W2 * H1;
+    H2 = H2 * A';
+    H2 = max(H2, 0);
+
+    % Dropout
+    H2 = customDropout(H2, dropoutRate);
+
+    % Layer 3
+    H3 = W3 * H2;
+    H3 = H3 * A';
+    H3 = max(H3, 0);
+
+    % Output layer
+    Z = W4 * H3;
     Z = Z * A';
 
+    % Softmax
     Z = Z - max(Z, [], 1);
+
     P = exp(Z);
     P = P ./ sum(P, 1);
 
+    % Cross entropy loss
     loss = -mean(sum(Y .* log(P + 1e-7), 1));
-    loss = loss + weightDecay * (sum(W1.^2, 'all') + sum(W2.^2, 'all')) / 2;
 
-    [gradW1, gradW2] = dlgradient(loss, W1, W2);
+    % L2 regularization
+    loss = loss + weightDecay * ...
+        (sum(W1.^2, 'all') + ...
+         sum(W2.^2, 'all') + ...
+         sum(W3.^2, 'all') + ...
+         sum(W4.^2, 'all')) / 2;
+
+    % Gradients
+    [gradW1, gradW2, gradW3, gradW4] = ...
+        dlgradient(loss, W1, W2, W3, W4);
+
+   end
+
+   function X = customDropout(X, dropoutRate)
+
+    if dropoutRate <= 0
+        return;
+    end
+
+    % Generate random binary mask
+    mask = rand(size(X), 'like', extractdata(X)) > dropoutRate;
+
+    % Inverted dropout
+    X = X .* dlarray(single(mask)) ./ (1 - dropoutRate);
+
 end
+
+ 
